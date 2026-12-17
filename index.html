@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src data:; connect-src https://0.peerjs.com wss://0.peerjs.com; base-uri 'none'; form-action 'none'">
+<title>QRいちじチャット</title>
+<style>
+:root{color-scheme:light;--bg:#e9eef6;--card:#fff;--ink:#17213d;--sub:#5b6785;--main:#2f4bd8;--mine:#2f4bd8;--line:#c9d2e3}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#11182c;--card:#1c2540;--ink:#edf1fb;--sub:#a4afcc;--main:#8ea2ff;--mine:#3b55d9;--line:#36426a}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Hiragino Sans",sans-serif}
+main{max-width:480px;margin:auto;padding:16px;min-height:100dvh;display:flex;flex-direction:column;gap:12px}
+h1{font-size:1.4rem;margin:8px 0}
+input,button{font:inherit;border-radius:10px;border:1px solid var(--line);padding:12px;background:var(--card);color:var(--ink)}
+input{width:100%;min-width:0}button{cursor:pointer}
+button.go{background:var(--mine);border-color:var(--mine);color:#fff;font-weight:700}
+.col{display:flex;flex-direction:column;gap:12px}.row{display:flex;gap:8px;align-items:center}
+p{margin:0}.sub{color:var(--sub);font-size:.85rem}
+.ticket{background:var(--card);border:2px dashed var(--line);border-radius:16px;padding:16px;text-align:center}
+#qr{background:#fff;padding:8px;width:100%;max-width:260px;border-radius:8px}
+progress{width:100%;height:6px;accent-color:var(--main)}
+#log{height:50dvh;flex:1 0 auto;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.m{max-width:80%;align-self:flex-start;background:var(--card);padding:8px 12px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.m.me{align-self:flex-end;background:var(--mine);color:#fff}
+.m b{display:block;font-size:.75rem;opacity:.7}
+.m.sys{align-self:center;background:none;color:var(--sub);font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+<h1>QRいちじチャット</h1>
+
+<section id="start" class="col">
+  <input id="name" maxlength="16" placeholder="ニックネーム" autocomplete="off">
+  <button class="go" id="pair">2人だけで話す</button>
+  <button id="group">グループを作る（最大10人）</button>
+  <button class="go" id="join" hidden>チャットに参加する</button>
+  <p class="sub">部屋は30分で消えます。会話は保存されません。本名や大事な情報は書かないでください。</p>
+</section>
+
+<section id="chat" class="col" hidden>
+  <div class="row"><p id="status" style="flex:1">接続しています…</p><button id="leave">退出</button></div>
+  <progress id="bar" max="1800000" value="1800000" aria-label="残り時間"></progress>
+  <div id="invite" class="ticket col" hidden>
+    <p>相手のスマホのカメラで読み取ってください</p>
+    <div><img id="qr" alt="招待用QRコード"></div>
+    <button id="copy">招待リンクをコピー</button>
+    <p class="sub">このQRを知っている人は参加できます。撮影や転送に注意してください。</p>
+  </div>
+  <button id="showqr" hidden>QRを表示／隠す</button>
+  <div id="log" aria-live="polite"></div>
+  <div class="row"><input id="text" maxlength="500" placeholder="メッセージ" autocomplete="off" disabled><button class="go" id="send" style="white-space:nowrap" disabled>送信</button></div>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const LIFE = 30 * 60 * 1000, MAX_GROUP = 10;
+const b64 = u => btoa(String.fromCharCode(...new Uint8Array(u))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const rand = n => b64(crypto.getRandomValues(new Uint8Array(n)));
+const utf = s => new TextEncoder().encode(s);
+const clean = (s, n) => String(s ?? '').trim().slice(0, n);
+
+const params = new URLSearchParams(location.hash.slice(1));
+let room = params.get('r'), secret = params.get('k');
+const isGuest = !!(room && secret);
+history.replaceState(null, '', location.pathname); // 鍵をアドレス欄に残さない
+
+let key, peer, host, myName, mode, endAt, over = false, used = false;
+const members = new Set(); // ホスト側: 認証済みの参加者
+let pending = 0;
+
+if (isGuest) { $('pair').hidden = $('group').hidden = true; $('join').hidden = false; }
+
+function add(text, who, me) {
+  const d = document.createElement('div');
+  d.className = 'm' + (who ? (me ? ' me' : '') : ' sys');
+  if (who && !me) { const b = document.createElement('b'); b.textContent = who; d.append(b); }
+  d.append(text); // textとして追加するのでHTMLは実行されない
+  $('log').append(d);
+  while ($('log').children.length > 200) $('log').firstChild.remove();
+  $('log').scrollTop = $('log').scrollHeight;
+}
+const ready = on => { $('text').disabled = $('send').disabled = !on; };
+
+function end(reason) {
+  if (over) return;
+  over = true; ready(false);
+  $('invite').hidden = $('showqr').hidden = true;
+  $('log').textContent = '';
+  add(reason + ' 会話は消去しました。');
+  $('status').textContent = '終了';
+  $('leave').textContent = '最初に戻る';
+  setTimeout(() => peer && peer.destroy(), 300);
+}
+
+// 暗号化された通信路（AES-GCM、連番で再送を拒否）
+function channel(conn, isHost) {
+  const c = { conn, aad: '', inN: 0, outN: 0, seen: Date.now(), q: Promise.resolve(), s: Promise.resolve() };
+  c.send = obj => c.s = c.s.then(async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name:'AES-GCM', iv, additionalData: utf(c.aad + (isHost ? 'down' : 'up')) }, key, utf(JSON.stringify({ ...obj, n: ++c.outN })));
+    conn.send({ ...(c.hello || {}), iv: b64(iv), d: b64(data) });
+    c.hello = null;
+  }).catch(() => {});
+  c.open = async p => {
+    if (typeof p.d !== 'string' || p.d.length > 8000) throw 0;
+    const raw = await crypto.subtle.decrypt({ name:'AES-GCM', iv: unb64(p.iv), additionalData: utf(c.aad + (isHost ? 'up' : 'down')) }, key, unb64(p.d));
+    const m = JSON.parse(new TextDecoder().decode(raw));
+    if (m.n <= c.inN) throw 0;
+    c.inN = m.n; c.seen = Date.now();
+    return m;
+  };
+  return c;
+}
+
+/* ---- ホスト ---- */
+const count = () => members.size + 1;
+function broadcast(obj, except) { members.forEach(c => c !== except && c.send(obj)); }
+function update() {
+  $('status').textContent = members.size ? `${count()}人が参加中` : '参加を待っています';
+  ready(members.size > 0);
+}
+function drop(c) {
+  if (!members.delete(c) || over) return;
+  c.conn.close();
+  if (mode === 'p') return end('相手が退出しました。');
+  add(`${c.name}さんが退出しました`);
+  broadcast({ t:'sys', text:`${c.name}さんが退出しました`, count: count() });
+  update();
+}
+function accept(conn) {
+  if (over || pending >= 10) return conn.on('open', () => conn.close());
+  pending++;
+  const c = channel(conn, true), hn = rand(16);
+  let authed = false, done = false, times = [];
+  const release = () => { if (!done) { done = true; pending--; } };
+  const timer = setTimeout(() => { if (!authed) { release(); conn.close(); } }, 10000);
+  conn.on('open', () => conn.send({ hn }));
+  conn.on('data', p => c.q = c.q.then(async () => {
+    if (over || !p) return;
+    if (!authed) {
+      c.aad = `${hn}|${String(p.gn).slice(0, 30)}|`;
+      const m = await c.open(p); // 鍵を知らなければここで失敗
+      if (m.t !== 'join') throw 0;
+      authed = true; clearTimeout(timer); release();
+      if (mode === 'p' ? used : count() >= MAX_GROUP) {
+        c.send({ t:'full' }); setTimeout(() => conn.close(), 500); return;
+      }
+      used = true; members.add(c);
+      c.name = clean(m.name, 16) || 'ゲスト';
+      c.send({ t:'ok', mode, left: endAt - Date.now(), count: count() });
+      add(`${c.name}さんが参加しました`);
+      broadcast({ t:'sys', text:`${c.name}さんが参加しました`, count: count() }, c);
+      if (mode === 'p') $('invite').hidden = true;
+      return update();
+    }
+    if (!members.has(c)) return;
+    const m = await c.open(p);
+    if (m.t === 'bye') return drop(c);
+    if (m.t !== 'msg') return;
+    const now = Date.now();
+    times = times.filter(t => now - t < 5000);
+    if (times.push(now) > 10) return; // 連投制限
+    const text = clean(m.text, 500);
+    if (!text) return;
+    add(text, c.name);
+    broadcast({ t:'msg', name: c.name, text }, c);
+  }).catch(() => { clearTimeout(timer); release(); drop(c); conn.close(); }));
+  conn.on('close', () => { clearTimeout(timer); release(); drop(c); });
+}
+
+/* ---- ゲスト ---- */
+function connect() {
+  const conn = peer.connect('qrc-' + room, { reliable: true, serialization: 'json' });
+  host = channel(conn, false);
+  let joined = false;
+  setTimeout(() => { if (!joined) end('接続できませんでした。回線を変えて、QRを作り直してください。'); }, 20000);
+  conn.on('data', p => host.q = host.q.then(async () => {
+    if (over || !p) return;
+    if (p.hn && !host.aad) {
+      const gn = rand(16);
+      host.aad = `${String(p.hn).slice(0, 30)}|${gn}|`;
+      host.hello = { gn };
+      return host.send({ t:'join', name: myName });
+    }
+    const m = await host.open(p);
+    if (m.t === 'full') { joined = true; return end('この部屋は満員です。'); }
+    if (m.t === 'ok') {
+      joined = true; mode = m.mode; endAt = Date.now() + Math.min(m.left, LIFE);
+      ready(true); add('参加しました');
+    }
+    if (m.t === 'ok' || m.t === 'sys') $('status').textContent = `${Number(m.count)}人が参加中`;
+    if (m.t === 'sys') add(clean(m.text, 40));
+    if (m.t === 'msg') add(clean(m.text, 500), clean(m.name, 16));
+    if (m.t === 'end') end('部屋が終了しました。');
+  }).catch(() => end('通信を確認できないため切断しました。')));
+  conn.on('close', () => end('接続が切れました。'));
+}
+
+async function begin(m) {
+  if (!window.Peer || !window.qrcode || !crypto.subtle) return alert('読み込みに失敗しました。https のURLで開いてください。');
+  myName = clean($('name').value, 16) || (isGuest ? 'ゲスト' : 'ホスト');
+  mode = m;
+  if (!isGuest) { room = rand(16); secret = rand(32); }
+  try { key = await crypto.subtle.importKey('raw', unb64(secret), 'AES-GCM', false, ['encrypt','decrypt']); }
+  catch { return alert('招待リンクが正しくありません。'); }
+  $('start').hidden = true; $('chat').hidden = false;
+  endAt = Date.now() + LIFE;
+  peer = isGuest ? new Peer() : new Peer('qrc-' + room);
+  peer.on('open', () => {
+    if (isGuest) { if (!host) connect(); return; }
+    if (over || $('qr').src) return;
+    const q = qrcode(0, 'M');
+    q.addData(`${location.origin}${location.pathname}#r=${room}&k=${secret}`);
+    q.make();
+    $('qr').src = q.createDataURL(6, 12);
+    $('copy').onclick = () => navigator.clipboard.writeText(`${location.origin}${location.pathname}#r=${room}&k=${secret}`).then(() => $('copy').textContent = 'コピーしました');
+    $('invite').hidden = false; $('showqr').hidden = mode === 'p';
+    update();
+  });
+  if (!isGuest) peer.on('connection', accept);
+  peer.on('disconnected', () => setTimeout(() => !over && !peer.destroyed && peer.reconnect(), 2000));
+  peer.on('error', e => {
+    if (e.type === 'peer-unavailable') end('部屋が見つかりません。');
+    else if (!['network','disconnected','webrtc'].includes(e.type)) end('接続エラーが起きました。');
+  });
+}
+
+function send() {
+  const text = clean($('text').value, 500);
+  if (!text || over) return;
+  if (isGuest) host.send({ t:'msg', text });
+  else broadcast({ t:'msg', name: myName, text });
+  add(text, myName, true);
+  $('text').value = '';
+}
+
+$('pair').onclick = () => begin('p');
+$('group').onclick = () => begin('g');
+$('join').onclick = () => begin();
+$('send').onclick = send;
+$('text').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) send(); };
+$('showqr').onclick = () => $('invite').hidden = !$('invite').hidden;
+$('leave').onclick = () => {
+  if (over) return location.reload();
+  if (isGuest) host?.send({ t:'bye' }); else broadcast({ t:'end' });
+  end('退出しました。');
+};
+
+let ticks = 0;
+setInterval(() => {
+  if (!endAt || over) return;
+  const left = endAt - Date.now();
+  $('bar').value = Math.max(left, 0);
+  $('bar').title = `残り${Math.ceil(left / 60000)}分`;
+  if (left <= 0) { if (!isGuest) broadcast({ t:'end' }); return end('30分が経過しました。'); }
+  if (++ticks % 5) return;
+  if (!isGuest) {
+    broadcast({ t:'ping' });
+    members.forEach(c => Date.now() - c.seen > 60000 && drop(c));
+  } else if (host?.aad) {
+    host.send({ t:'ping' });
+    if (Date.now() - host.seen > 60000) end('接続が切れました。');
+  }
+}, 1000);
+</script>
+</body>
+</html>
